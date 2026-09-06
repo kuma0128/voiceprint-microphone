@@ -2,6 +2,12 @@
 
 登録した本人の声を手掛かりに、マイクへ入る別人の声を抑えるWindowsアプリです。既定では本人の声の連続性を優先し、48 kHzのノイズ除去を同時発話中も継続します。本人を直前に確認できた後の重複区間は通すため、その区間には別人の声も残ります。処理と声紋保存はPC内で行い、声紋を外部へ送信しません。
 
+## ダウンロード（Windows x64）
+
+[最新版の配布ZIPをダウンロード](https://github.com/kuma0128/voiceprint-microphone/releases/latest/download/VoiceprintMic-windows-x64.zip)し、ZIP全体を展開してから、中の `VoiceprintMic/Start-VoiceprintMic.cmd` を起動してください。実行ファイル、起動スクリプト、必要なモデルとDLLを同梱しています。
+
+[リリース一覧](https://github.com/kuma0128/voiceprint-microphone/releases)には変更内容とSHA-256チェックサムも掲載しています。Assetsの `VoiceprintMic-windows-x64.zip` が実行用パッケージです。下記の機器名は開発環境の例なので、お使いの入力・出力機器を画面で選択してください。
+
 ## 初回セットアップ
 
 1. `Start-VoiceprintMic.cmd` をダブルクリックします。
