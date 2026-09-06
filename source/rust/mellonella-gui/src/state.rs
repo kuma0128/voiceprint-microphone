@@ -120,6 +120,9 @@ pub struct AppState {
     /// dialog in the Settings panel; persisted in-memory only for this
     /// session.
     pub tse_onnx_path: Option<PathBuf>,
+    /// Keep the owner's speech continuous during overlap; nearby voices
+    /// remain in that interval. The default follows the selected live policy.
+    pub preserve_overlap: bool,
     /// Mic-enrollment recording duration in seconds. Step 20 made
     /// this user-configurable from the GUI (a slider next to the
     /// Record button); default matches the previous fixed
@@ -190,6 +193,7 @@ impl Default for AppState {
             selected_input,
             selected_output,
             tse_onnx_path,
+            preserve_overlap: load_overlap_policy(),
             record_duration_secs: DEFAULT_RECORD_SECS,
             gate_cfg,
             gate_tuning,
@@ -369,6 +373,12 @@ const GATE_SETTINGS_FORMAT: &str = "v2";
 #[must_use]
 pub fn gate_settings_path() -> Option<PathBuf> {
     Some(mellonella_config_dir()?.join("gate-settings.txt"))
+}
+
+fn load_overlap_policy() -> bool {
+    mellonella_config_dir()
+        .and_then(|dir| std::fs::read_to_string(dir.join("overlap-policy.txt")).ok())
+        .map_or(true, |text| text.trim() != "extraction")
 }
 
 /// Threshold file written by packaged builds before the live gate UI
@@ -899,21 +909,15 @@ impl AppState {
         } else {
             None
         };
-        // Auto-resolve the pyannote-3.0 segmentation ONNX so the
-        // streaming engine picks the adaptive (Solo→DFN3 /
-        // Overlap→TSE) routing path. Without this, the engine
-        // falls back to the legacy TSE → DFN3 cascade which both
-        // (a) attenuates voice by ~28 dB and (b) runs both stages
-        // simultaneously per chunk, ~doubling the CPU cost and
-        // producing the steady ~15 underruns/s we saw in the
-        // user's first-run logs.
+        // The detector controls the overlap gate in continuity mode and
+        // TSE/DFN3 switching in the experimental extraction mode.
         let mut overlap_onnx_path =
             mellonella_core::hf_fetch::ensure_overlap_seg_onnx(|_, _| {}).ok();
         let mut pipeline_cfg = self.pipeline_cfg.clone();
         // Auto-resolve TSE ONNX if the user hasn't picked one — the
         // fetcher's cache hit path makes this cheap on every launch
         // after the first.
-        if sepformer_onnx_path.is_none() && self.tse_onnx_path.is_none() {
+        if !self.preserve_overlap && sepformer_onnx_path.is_none() && self.tse_onnx_path.is_none() {
             if let Ok(p) = mellonella_core::hf_fetch::ensure_tse_prod_48k_onnx(|_, _, _| {}) {
                 self.tse_onnx_path = Some(p);
             }
@@ -924,6 +928,12 @@ impl AppState {
             // avoid double separation, excess attenuation and CPU cost.
             pipeline_cfg.tse = None;
             overlap_onnx_path = None;
+        } else if self.preserve_overlap {
+            pipeline_cfg.tse = None;
+            if dfn3_onnx_path.is_none() || overlap_onnx_path.is_none() {
+                self.last_error = Some("声を途切れにくくするには、ノイズ除去モデルと重複発話検出モデルが必要です。modelsフォルダーを確認してください。".to_string());
+                return;
+            }
         } else if let Some(onnx) = self.tse_onnx_path.as_ref() {
             if !onnx.exists() {
                 self.last_error = Some(format!("TSE ONNX path does not exist: {}", onnx.display()));
@@ -966,11 +976,11 @@ impl AppState {
                 // on `SessionConfig` below — keep `None` here as the
                 // construction-time default.
                 dfn3_onnx_path: None,
-                // During overlap, TSE is already the target-speaker
-                // classifier. Do not let a louder raw mixture mute the
-                // correctly extracted enrolled speaker, and never mix
-                // the raw friend's voice back into the result.
+                // Preserve a recently confirmed owner's continuous speech
+                // while voices overlap. The core keeps DFN3 state and
+                // requires owner evidence before bypassing the score gate.
                 overlap_bypass_speaker_gate: true,
+                overlap_preserve_mix: self.preserve_overlap && sepformer_onnx_path.is_none(),
                 overlap_wet_dry_alpha: 1.0,
                 // Require three consecutive detector decisions. One
                 // 250 ms decision made normal conversation flap between
@@ -1030,6 +1040,22 @@ impl AppState {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::write(&path, format!("{:.3}\n", self.separator_tuning.threshold()));
+    }
+
+    /// Persist the overlap policy, applied on the next filter start.
+    pub fn save_overlap_policy(&mut self) {
+        if let Some(dir) = mellonella_config_dir() {
+            let policy = if self.preserve_overlap {
+                "continuity\n"
+            } else {
+                "extraction\n"
+            };
+            if let Err(error) = std::fs::create_dir_all(&dir)
+                .and_then(|()| std::fs::write(dir.join("overlap-policy.txt"), policy))
+            {
+                self.last_error = Some(format!("同時発話の設定を保存できません: {error}"));
+            }
+        }
     }
 
     /// Persist the live gate controls. The in-memory values have
@@ -1223,6 +1249,19 @@ mod tests {
             "unexpected suffix: {}",
             p.display()
         );
+    }
+
+    #[test]
+    fn overlap_policy_persists_and_defaults_to_continuity() {
+        assert!(load_overlap_policy());
+        let mut state = AppState::default();
+        state.preserve_overlap = false;
+        state.save_overlap_policy();
+        assert!(state.last_error.is_none());
+        assert!(!load_overlap_policy());
+        state.preserve_overlap = true;
+        state.save_overlap_policy();
+        assert!(load_overlap_policy());
     }
 
     // ----------------------------------------------------------------

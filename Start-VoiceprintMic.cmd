@@ -10,8 +10,8 @@ set "MELLONELLA_TSE_PROD_48K_ONNX=%~dp0models\tse\tse_prod_48k.onnx"
 
 rem The legacy 8 kHz, one-second SepFormer path is intentionally disabled.
 rem It split even solo speech, damaged bandwidth, and produced unstable
-rem post-separation voiceprints. The 48 kHz adaptive TSE path above runs
-rem only while overlapping speakers are detected.
+rem post-separation voiceprints. The default continuity policy keeps
+rem 48 kHz DFN3 running through overlap. TSE is an experimental opt-in.
 set "MELLONELLA_SEPFORMER_ONNX="
 
 rem Partial names are enough. The app selects the first matching device.

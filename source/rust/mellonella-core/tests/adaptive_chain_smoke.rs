@@ -184,18 +184,16 @@ fn adaptive_chain_swaps_solo_overlap_solo_on_three_segment_input() {
     };
     let mut pipeline = StreamingPipeline::new(pool, cfg, comp).expect("build");
 
-    // Track the chain mode reported in the per-second log line by
-    // sampling the state directly between chunks. The pipeline
-    // doesn't expose the mode publicly, so we infer it from the
-    // gate-decisions stream + the stderr logs the engine emits on
-    // transition. For the assertion we rely on "at least one TSE→DFN3
-    // transition occurred during the sequence" + the no-NaN check.
+    // Sample the public mode after each chunk so a silent detector
+    // cannot make this transition regression pass accidentally.
     let mut all_output: Vec<f32> = Vec::with_capacity(three_48k.len());
     let mut nan = 0_usize;
     let mut inf = 0_usize;
     let mut chunks = 0_u64;
+    let mut saw_overlap = false;
     for c in three_48k.chunks(480) {
         let o = pipeline.push_samples(c).expect("push");
+        saw_overlap |= pipeline.chain_mode() == ChainMode::Overlap;
         for &s in &o.audio {
             if s.is_nan() {
                 nan += 1;
@@ -221,6 +219,15 @@ fn adaptive_chain_swaps_solo_overlap_solo_on_three_segment_input() {
 
     assert_eq!(nan, 0, "chain emitted {nan} NaN samples");
     assert_eq!(inf, 0, "chain emitted {inf} Inf samples");
+    assert!(
+        saw_overlap,
+        "the mixed voices must actually activate extraction"
+    );
+    assert_eq!(
+        pipeline.chain_mode(),
+        ChainMode::Solo,
+        "must return to solo after the mixture"
+    );
     assert!(
         !all_output.is_empty(),
         "chain produced no output for {} input samples",
@@ -264,3 +271,102 @@ fn write_pcm16_mono_wav(path: &str, samples: &[f32], sample_rate: u32) {
 
 #[allow(dead_code)]
 fn keep_chain_mode_in_scope(_: ChainMode) {}
+
+/// Changing overlap policy must not restart DFN3 or lose its buffered tail.
+/// Compare every emitted sample with a continuously running DFN3 control,
+/// once ending inside overlap and once after returning to solo speech.
+#[test]
+fn continuity_route_preserves_dfn3_across_transitions_and_flush() {
+    let required = || {
+        Some((
+            env_path("MELLONELLA_ECAPA_ONNX")?,
+            env_path("MELLONELLA_VAD_ONNX")?,
+            env_path("MELLONELLA_DFN3_ONNX")?,
+            env_path("MELLONELLA_OVERLAP_SEG_ONNX")?,
+            env_path("MELLONELLA_OVERLAP_TEST_SOLO_WAV")?,
+            env_path("MELLONELLA_OVERLAP_TEST_MIX_WAV")?,
+        ))
+    };
+    let Some((ecapa, vad, dfn3, detector, solo_path, mix_path)) = required() else {
+        return;
+    };
+    if std::env::var_os("ORT_DYLIB_PATH").is_none() {
+        return;
+    }
+    let (solo, sr) = read_pcm16_mono_wav(&solo_path);
+    let solo = to_16k(solo, sr);
+    let (mix, sr) = read_pcm16_mono_wav(&mix_path);
+    let mix = to_16k(mix, sr);
+    let audio = resample_to(&build_three_segment_16k(&solo, &mix), 16_000, 48_000).unwrap();
+    let components = || PipelineComponents {
+        vad: SileroVad::from_onnx_path(&vad, 16_000).unwrap(),
+        fbank: Fbank::with_speechbrain_filterbank().unwrap(),
+        ecapa: EcapaTdnn::from_onnx_path(&ecapa).unwrap(),
+        cohort: Vec::new(),
+        tse: None,
+    };
+    let pool =
+        enroll_from_recording(&solo, &mut components(), EmbeddingPoolConfig::default()).unwrap();
+    for seconds in [8, 12] {
+        let mut control_audio: Vec<f32> = Vec::new();
+        for preserve_mix in [false, true] {
+            let cfg = StreamingConfig {
+                pipeline: PipelineConfig {
+                    enable_auto_learn: false,
+                    ..PipelineConfig::default()
+                },
+                dfn3_onnx_path: Some(dfn3.clone()),
+                overlap_onnx_path: preserve_mix.then(|| detector.clone()),
+                overlap_preserve_mix: preserve_mix,
+                // Keep the same score gate in both runs to isolate the
+                // audio route. The live policy is checked by voice_filter_probe.
+                overlap_bypass_speaker_gate: false,
+                overlap_rms_match: false,
+                overlap_hold_off_ms: 1_250.0,
+                ..StreamingConfig::default()
+            };
+            let mut pipeline = StreamingPipeline::new(pool.clone(), cfg, components()).unwrap();
+            let mut out: Vec<f32> = Vec::new();
+            let mut saw_overlap = false;
+            // The resampler trims its filter delay from the final samples.
+            let end = (seconds * 48_000).min(audio.len());
+            for chunk in audio[..end].chunks(480) {
+                out.extend(pipeline.push_samples(chunk).unwrap().audio);
+                saw_overlap |= pipeline.chain_mode() == ChainMode::Overlap;
+            }
+            out.extend(pipeline.flush().unwrap().audio);
+            assert!(out.iter().all(|x| x.is_finite()));
+            if preserve_mix {
+                assert!(saw_overlap, "real male mixture must activate the detector");
+                assert_eq!(
+                    pipeline.chain_mode(),
+                    if seconds == 8 {
+                        ChainMode::Overlap
+                    } else {
+                        ChainMode::Solo
+                    }
+                );
+                assert_eq!(
+                    out.len(),
+                    control_audio.len(),
+                    "no samples lost on a transition or flush"
+                );
+                let maximum_error = out
+                    .iter()
+                    .zip(&control_audio)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    maximum_error < 1e-6,
+                    "DFN3 restarted or changed gain: max error {maximum_error}"
+                );
+                eprintln!(
+                    "continuity: {seconds}s, {} samples match uninterrupted DFN3",
+                    out.len()
+                );
+            } else {
+                control_audio = out;
+            }
+        }
+    }
+}

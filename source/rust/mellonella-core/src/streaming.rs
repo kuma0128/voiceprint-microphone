@@ -187,10 +187,13 @@ pub struct StreamingConfig {
     ///   extraction acts as its own (mask-based) noise / interference
     ///   suppressor in this regime.
     ///
-    /// Both `tse` (under `pipeline.tse`) and `dfn3_onnx_path` must
+    /// Unless `overlap_preserve_mix` is enabled, both `tse` (under
+    /// `pipeline.tse`) and `dfn3_onnx_path` must
     /// also be configured for the toggle to have anything to switch
     /// between; with the overlap ONNX absent (or `tse` / `dfn3_onnx_path`
-    /// unset) the engine keeps its legacy cascade behaviour.
+    /// unset) the engine keeps its legacy cascade behaviour. With
+    /// `overlap_preserve_mix`, only DFN3 and the detector are needed;
+    /// the detector changes the gate policy while DFN3 runs continuously.
     pub overlap_onnx_path: Option<PathBuf>,
     /// Mean per-frame overlap probability above which the engine
     /// considers two or more speakers active. Default `0.10` — sits
@@ -220,6 +223,13 @@ pub struct StreamingConfig {
     /// second decision. Solo mode is unchanged and still requires the
     /// enrolled voiceprint.
     pub overlap_bypass_speaker_gate: bool,
+    /// Keep DFN3 running continuously, including overlapping speech. This
+    /// prioritizes the owner's continuity when the installed TSE cannot
+    /// separate a mixture reliably. Other voices remain during overlap.
+    /// The overlap gate may bypass identity only after a recent positive
+    /// owner decision; two unknown voices cannot open it by themselves.
+    /// Requires DFN3 and an overlap detector. TSE is not loaded in this mode.
+    pub overlap_preserve_mix: bool,
     /// Post-chain makeup gain (dB) applied while
     /// [`crate::streaming::ChainMode::Solo`] is active. The DFN3-only
     /// solo path attenuates real speech by ~4-6 dB RMS as a side
@@ -355,6 +365,7 @@ impl Default for StreamingConfig {
             overlap_hold_on_ms: 500.0,
             overlap_hold_off_ms: 2_000.0,
             overlap_bypass_speaker_gate: false,
+            overlap_preserve_mix: false,
             makeup_gain_db_solo: 5.0,
             makeup_gain_db_overlap: 0.0,
             chain_soft_clip: true,
@@ -999,6 +1010,10 @@ pub(crate) struct StreamingState {
     /// single-speaker live-monitor case. Flips to `Overlap` (TSE
     /// only) once the detector reports sustained overlap.
     chain_mode: ChainMode,
+    /// Owner evidence for the continuity route, independent of the TSE gate.
+    overlap_continuity: OverlapContinuity,
+    /// Smoothed DFN3 level recovery for the continuity policy.
+    continuity_makeup_lin: f32,
     /// Hysteresis accumulator: ms spent above
     /// `overlap_threshold` since the last `Solo → Overlap` flip.
     overlap_above_ms: f32,
@@ -1015,12 +1030,54 @@ pub enum ChainMode {
     /// Selected at session start and whenever the detector reports
     /// sustained non-overlap.
     Solo,
-    /// Multiple speakers present: route audio through TSE only
+    /// Multiple speakers present: normally route audio through TSE only
     /// (target-speaker extraction). DFN3 stays bypassed because
     /// cascading TSE → DFN3 attenuates output by ~28 dB; TSE's
     /// mask-based suppression covers the noise case sufficiently
-    /// during overlap.
+    /// during overlap. `overlap_preserve_mix` instead keeps DFN3 running.
     Overlap,
+}
+
+/// Preserve an already identified owner across one overlapping turn. A
+/// detector response alone says only how many people are speaking.
+#[derive(Default)]
+struct OverlapContinuity {
+    last_target_trigger: Option<usize>,
+    authorized: bool,
+}
+
+impl OverlapContinuity {
+    fn update(
+        &mut self,
+        mode: ChainMode,
+        frame: usize,
+        target_trigger: Option<usize>,
+        recent_frames: usize,
+    ) -> bool {
+        if let Some(trigger) = target_trigger {
+            self.last_target_trigger = Some(
+                self.last_target_trigger
+                    .map_or(trigger, |old| old.max(trigger)),
+            );
+        }
+        if mode == ChainMode::Solo {
+            self.authorized = false;
+        } else if self
+            .last_target_trigger
+            .is_some_and(|trigger| frame.saturating_sub(trigger) <= recent_frames)
+        {
+            self.authorized = true;
+        }
+        self.authorized
+    }
+}
+
+fn audio_chain_mode(mode: ChainMode, preserve_mix: bool) -> ChainMode {
+    if preserve_mix {
+        ChainMode::Solo
+    } else {
+        mode
+    }
 }
 
 /// VAD speech decision extended by a hangover: `true` while speech is
@@ -1768,6 +1825,8 @@ impl StreamingState {
             solo_output_rms_ema: 0.0,
             overlap_detector: None,
             chain_mode: ChainMode::Solo,
+            overlap_continuity: OverlapContinuity::default(),
+            continuity_makeup_lin: db_to_lin(config.makeup_gain_db_solo),
             overlap_above_ms: 0.0,
             overlap_below_ms: 0.0,
         })
@@ -1853,6 +1912,8 @@ impl StreamingState {
         self.chain_transition_prev_alpha = 1.0;
         self.solo_output_rms_ema = 0.0;
         self.chain_mode = ChainMode::Solo;
+        self.overlap_continuity = OverlapContinuity::default();
+        self.continuity_makeup_lin = db_to_lin(config.makeup_gain_db_solo);
         self.overlap_above_ms = 0.0;
         self.overlap_below_ms = 0.0;
     }
@@ -2052,6 +2113,7 @@ impl StreamingState {
             // by scoring alone; from their second onward the purge is
             // live.
             if pipeline_cfg.turn_boundary_silence_ms > 0.0
+                && !(config.overlap_preserve_mix && self.chain_mode == ChainMode::Overlap)
                 && self.score.others_known
                 && self.silence_ms_since_speech >= pipeline_cfg.turn_boundary_silence_ms
                 && !self.speech_buffer.is_empty()
@@ -2237,10 +2299,31 @@ impl StreamingState {
                 self.awaiting_fresh_identity = None;
             }
         }
+        let overlap_bypass = if config.overlap_preserve_mix {
+            let target_confirmed = now_speech
+                && self.awaiting_fresh_identity.is_none()
+                && gate_score >= self.gate_state.effective_theta_pass()
+                && gate_score - self.score.last_other >= config.gate.other_speaker_margin;
+            if silence_forced_off {
+                self.overlap_continuity = OverlapContinuity::default();
+            }
+            let target_trigger = target_confirmed
+                .then_some(self.score.last_applied_trigger_frame)
+                .flatten();
+            config.overlap_bypass_speaker_gate
+                && self.overlap_continuity.update(
+                    self.chain_mode,
+                    self.frame_idx,
+                    target_trigger,
+                    (2_000.0 / dt_ms) as usize,
+                )
+        } else {
+            config.overlap_bypass_speaker_gate
+        };
         let is_on = final_gate_decision(
             adaptive,
             self.chain_mode,
-            config.overlap_bypass_speaker_gate,
+            overlap_bypass,
             speech_with_hangover,
             is_on_score,
             silence_forced_off,
@@ -2315,8 +2398,9 @@ impl StreamingState {
             // current `chain_mode`. Otherwise (`adaptive == false`) the
             // legacy cascade (TSE → DFN3, with either / both possibly
             // absent) runs.
+            let mode = audio_chain_mode(self.chain_mode, config.overlap_preserve_mix);
             let after_tse: Vec<f32> = if let Some(stage) = self.tse_stage.as_mut() {
-                if adaptive && self.chain_mode == ChainMode::Solo {
+                if adaptive && mode == ChainMode::Solo {
                     chain_audio.to_vec()
                 } else {
                     stage.process(chain_audio).map_err(PipelineError::from)?
@@ -2326,7 +2410,7 @@ impl StreamingState {
             };
             log_first_nan("after TSE", &after_tse);
             let after_dfn3: Vec<f32> = if let Some(stream) = self.dfn3_stream.as_mut() {
-                if adaptive && self.chain_mode == ChainMode::Overlap {
+                if adaptive && mode == ChainMode::Overlap {
                     after_tse
                 } else {
                     stream.push_samples(&after_tse)?
@@ -2335,7 +2419,6 @@ impl StreamingState {
                 after_tse
             };
             log_first_nan("after DFN3", &after_dfn3);
-            let mode = self.chain_mode;
             self.emit_chain_output(&after_dfn3, mode, config, out);
             out.tse_applied = self.tse_stage.is_some();
         } else {
@@ -2395,7 +2478,40 @@ impl StreamingState {
         // amount of raw audio to mask Conv-TasNet artefacts.
         let soft_clip_enabled = config.chain_soft_clip;
         let target_makeup_lin = match mode {
-            ChainMode::Solo => db_to_lin(config.makeup_gain_db_solo),
+            ChainMode::Solo => {
+                let base = db_to_lin(config.makeup_gain_db_solo);
+                if config.overlap_preserve_mix {
+                    // DFN3 can attenuate a two-voice mixture much more than
+                    // solo speech. Recover its level gradually while overlap
+                    // is authorized, without amplifying a quiet solo passage
+                    // or resetting the denoiser on a policy transition.
+                    let target = if self.chain_mode == ChainMode::Overlap
+                        && self.overlap_continuity.authorized
+                        && config.overlap_rms_match
+                    {
+                        let out_energy: f32 = processed[..n_emit].iter().map(|x| x * x).sum();
+                        let in_energy: f32 = self
+                            .chain_pending_raw
+                            .iter()
+                            .take(n_emit)
+                            .map(|x| x * x)
+                            .sum();
+                        let maximum = db_to_lin(config.overlap_rms_match_max_gain_db).max(base);
+                        (in_energy / out_energy.max(1e-12))
+                            .sqrt()
+                            .clamp(base, maximum)
+                    } else {
+                        base
+                    };
+                    let alpha = 1.0
+                        - (-sample_count_as_f32(n_emit) / (config.audio_sample_rate as f32 * 0.15))
+                            .exp();
+                    self.continuity_makeup_lin += alpha * (target - self.continuity_makeup_lin);
+                    self.continuity_makeup_lin
+                } else {
+                    base
+                }
+            }
             ChainMode::Overlap => {
                 let static_lin = db_to_lin(config.makeup_gain_db_overlap);
                 let rms_match_lin = if config.overlap_rms_match {
@@ -2574,6 +2690,15 @@ impl StreamingState {
                     "[streaming] chain mode {:?} → {:?} (overlap_prob mean {:.3})",
                     self.chain_mode, new_mode, decision.mean_overlap_prob
                 );
+                // The continuity route changes only the gate policy. DFN3
+                // still owns every sample; flushing/resetting it here would
+                // interrupt speech and lose its noise estimate at each turn.
+                if config.overlap_preserve_mix {
+                    self.chain_mode = new_mode;
+                    self.overlap_above_ms = 0.0;
+                    self.overlap_below_ms = 0.0;
+                    return Ok(());
+                }
                 // Drain the outgoing stage before switching so the
                 // samples it still holds reach the output instead of
                 // being discarded with the pending-gain queue below.
@@ -2865,7 +2990,10 @@ impl StreamingState {
             // Exactly one stage was active, so only that one holds
             // anything. Pushing a TSE tail through the bypassed DFN3
             // would run it through a stage this audio never entered.
-            self.flush_active_chain_stage(self.chain_mode)?
+            self.flush_active_chain_stage(audio_chain_mode(
+                self.chain_mode,
+                config.overlap_preserve_mix,
+            ))?
         } else {
             // Legacy cascade: flush TSE first, feed its tail to DFN3,
             // then flush DFN3's lookahead so the very last hop emerges.
@@ -2888,7 +3016,7 @@ impl StreamingState {
         };
         // Emits as many samples as there are pending gains; any surplus
         // came from TSE's zero-pad and is dropped.
-        let mode = self.chain_mode;
+        let mode = audio_chain_mode(self.chain_mode, config.overlap_preserve_mix);
         self.emit_chain_output(&chain_tail, mode, config, out);
         self.chain_pending_gain.clear();
         self.chain_pending_raw.clear();
@@ -2896,12 +3024,11 @@ impl StreamingState {
         Ok(())
     }
 
-    /// Whether adaptive (`Solo`→DFN3 / `Overlap`→TSE) routing is live.
-    /// Requires all three of the overlap detector, TSE and DFN3 — with
-    /// any of them absent there is nothing to switch between and the
-    /// legacy TSE → DFN3 cascade runs instead.
+    /// Whether overlap-dependent gating/routing is live. Construction
+    /// requires DFN3 plus either TSE or the continuity policy.
     fn adaptive_routing(&self) -> bool {
-        self.overlap_detector.is_some() && self.tse_stage.is_some() && self.dfn3_stream.is_some()
+        // Construction attaches this only when a complete audio route exists.
+        self.overlap_detector.is_some()
     }
 
     /// Async counterpart of [`Self::flush`]. Drains any residue +
@@ -3012,6 +3139,13 @@ impl StreamingPipeline {
     ) -> Result<Self, PipelineError> {
         validate_other_speaker_gate_config(&config.gate)?;
         // Stage C, Phase 5 part 3 + Step 4: TSE wiring for streaming.
+        if config.overlap_preserve_mix
+            && (config.dfn3_onnx_path.is_none() || config.overlap_onnx_path.is_none())
+        {
+            return Err(PipelineError::InvalidGateConfig(
+                "overlap_preserve_mix requires DFN3 and an overlap detector",
+            ));
+        }
         // Both sync (`async_refresh=false`) and async
         // (`async_refresh=true`) paths now support TSE. The cond
         // embedding is snapshotted **once** here (mirroring offline's
@@ -3023,7 +3157,7 @@ impl StreamingPipeline {
         //
         // TODO(phase-5-step5): refresh the cond embedding on each
         // auto-learn anchor update.
-        let tse_enabled = config.pipeline.tse.is_some();
+        let tse_enabled = config.pipeline.tse.is_some() && !config.overlap_preserve_mix;
         if tse_enabled {
             let stage_cfg = config
                 .pipeline
@@ -3080,11 +3214,10 @@ impl StreamingPipeline {
             None
         };
 
-        // Adaptive-chain overlap detector. Only attached when **all
-        // three** of TSE, DFN3, and the overlap ONNX are configured —
-        // there's nothing to switch between otherwise.
+        // Attach the detector only with a complete audio route: either
+        // TSE/DFN3 switching, or continuous DFN3 with an overlap gate.
         let overlap_detector = if config.overlap_onnx_path.is_some()
-            && live_stage.is_some()
+            && (live_stage.is_some() || config.overlap_preserve_mix)
             && dfn3_stream.is_some()
         {
             let path = config.overlap_onnx_path.as_deref().expect("Some");
@@ -3316,6 +3449,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn overlap_continuity_requires_recent_owner_and_expires_between_turns() {
+        let mut continuity = OverlapContinuity::default();
+        // Two unrecognized people cannot qualify on overlap alone.
+        assert!(!continuity.update(ChainMode::Overlap, 100, None, 20));
+        assert!(!continuity.update(ChainMode::Solo, 100, Some(100), 20));
+        assert!(continuity.update(ChainMode::Overlap, 110, None, 20));
+        // Mixed-window scores may drop for the entire overlapping turn.
+        assert!(continuity.update(ChainMode::Overlap, 300, None, 20));
+        assert!(!continuity.update(ChainMode::Solo, 310, None, 20));
+        assert!(!continuity.update(ChainMode::Overlap, 320, None, 20));
+        assert!(continuity.update(ChainMode::Overlap, 330, Some(329), 20));
+        continuity = OverlapContinuity::default();
+        assert!(!continuity.update(ChainMode::Overlap, 340, None, 20));
+    }
+
+    #[test]
     fn transparent_limiter_is_exactly_linear_for_normal_speech() {
         for sample in [-0.95_f32, -0.75, -0.5, -0.1, 0.0, 0.1, 0.5, 0.75, 0.95] {
             assert_eq!(transparent_soft_limit(sample), sample);
@@ -3498,6 +3647,9 @@ mod tests {
         state.chain_transition_prev_alpha = 0.4;
         state.solo_output_rms_ema = 0.25;
         state.chain_mode = ChainMode::Overlap;
+        state.overlap_continuity.last_target_trigger = Some(3);
+        state.overlap_continuity.authorized = true;
+        state.continuity_makeup_lin = 4.0;
         state.overlap_above_ms = 500.0;
         state.overlap_below_ms = 250.0;
 
@@ -3511,6 +3663,9 @@ mod tests {
         assert_eq!(state.chain_transition_prev_alpha, 1.0);
         assert_eq!(state.solo_output_rms_ema, 0.0);
         assert_eq!(state.chain_mode, ChainMode::Solo);
+        assert!(state.overlap_continuity.last_target_trigger.is_none());
+        assert!(!state.overlap_continuity.authorized);
+        assert_eq!(state.continuity_makeup_lin, 1.0);
         assert_eq!(state.overlap_above_ms, 0.0);
         assert_eq!(state.overlap_below_ms, 0.0);
     }

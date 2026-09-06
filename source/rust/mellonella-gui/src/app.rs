@@ -167,7 +167,7 @@ impl MellonellaApp {
                 } else {
                     (
                         "▶ フィルター開始",
-                        "マイク → 声紋抽出 → 選択した出力、の順で処理を開始します。",
+                        "マイク → 声紋判定・ノイズ除去 → 選択した出力、の順で処理を開始します。",
                     )
                 };
                 if ui
@@ -335,8 +335,10 @@ impl MellonellaApp {
             ui.separator();
             ui.weak(if sepformer_available {
                 "● 強力2話者分離（声紋選択）"
+            } else if self.state.preserve_overlap {
+                "● 同時発話は声の連続性を優先"
             } else if tse_available {
-                "● 標準の本人音声抽出"
+                "● 本人音声抽出（実験的）"
             } else {
                 "○ 本人音声の抽出モデル未設定"
             });
@@ -397,7 +399,17 @@ impl MellonellaApp {
                 } else {
                     self.render_gate_controls(ui, running);
                 }
-                self.render_tse_model_controls(ui);
+                if !self.state.sepformer_available() {
+                    ui.separator();
+                    if ui.checkbox(&mut self.state.preserve_overlap, "同時発話でも本人の声を途切れにくくする").changed() {
+                        self.state.save_overlap_policy();
+                    }
+                    ui.weak("オンの間は、重なった区間に別人の声も残ります。変更は次回開始時に反映されます。");
+                    if !self.state.preserve_overlap {
+                        ui.weak("抽出モデルは声の組み合わせによって十分に分離できず、本人の声も弱くなる場合があります。");
+                        self.render_tse_model_controls(ui);
+                    }
+                }
             });
     }
 
@@ -491,7 +503,7 @@ impl MellonellaApp {
         ui.weak(
             "変更は実行中でも即時反映・自動保存されます。本人まで抑制される場合は厳しさを\
              0.03ずつ下げるか途切れ保護を伸ばし、友達が通る場合は厳しさを0.03ずつ上げます。\
-             二人同時に話す区間は別の本人抽出モデルが自動処理します。",
+             同時発話の扱いは下の設定で変更できます。",
         );
         ui.weak(
             "他人の声は、しきい値だけでなく「その場で聞こえた別人の声」との比較でも判定します。\
